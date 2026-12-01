@@ -1,0 +1,15 @@
+node_modules/
+.cursor/
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.log
+.DS_Store
+web/dist/
+web/node_modules/
+test/routing_eval_report.json
+context.md

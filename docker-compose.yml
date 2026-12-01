@@ -1,0 +1,35 @@
+# Prism — gateway only (OpenRouter upstream)
+# Usage:
+#   docker compose up --build
+# Then: curl http://localhost:8080/health
+#
+# Set OPENROUTER_API_KEY in the environment (or a .env file next to this compose file).
+# Admin / Chat UIs stay on the host (npm run admin / npm run chat) and talk to :8080.
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      PRISM_HOST: "0.0.0.0"
+      PRISM_PORT: "8080"
+      PRISM_UPSTREAM: openrouter
+      PRISM_DB_PATH: /data/prism.db
+      PRISM_UPSTREAM_TIMEOUT_MS: "20000"
+      PRISM_ADMIN_TOKEN: prism-admin-demo
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      TRANSFORMERS_CACHE: /cache/transformers
+      HF_HOME: /cache/huggingface
+      XDG_CACHE_HOME: /cache
+    volumes:
+      - prism-db:/data
+      - prism-embeddings:/cache
+    restart: unless-stopped
+
+volumes:
+  prism-db: # SQLite file survives compose restarts
+  prism-embeddings: # MiniLM download cached across boots
