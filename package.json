@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "test": "node --test test/limiter.test.js test/budget.test.js test/adapter-stream.test.js test/pipe-sse.test.js test/router.test.js test/cache.test.js test/guardrails.test.js test/health.test.js",
+    "test": "node --test test/limiter.test.js test/budget.test.js test/adapter-stream.test.js test/pipe-sse.test.js test/router.test.js test/cache.test.js test/guardrails.test.js test/health.test.js test/gateway.integration.test.js",
     "eval:routing": "node test/run-routing-eval.mjs",
     "eval:cache": "node test/run-phase5-eval.mjs",
     "admin": "npm --prefix web run dev",
@@ -22,6 +22,7 @@
     "@fastify/cors": "^10.1.0",
     "@xenova/transformers": "^2.17.2",
     "dotenv": "^16.4.7",
-    "fastify": "^5.2.1"
+    "fastify": "^5.2.1",
+    "redis": "^4.7.1"
   }
 }

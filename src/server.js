@@ -1,21 +1,24 @@
+import { pathToFileURL } from 'node:url';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
+import { resolveAdminToken } from './adminAuth.js';
 import { config } from './config.js';
-import { initDb, listSeededVirtualKeys } from './db.js';
+import { corsOriginOption } from './cors.js';
+import { displayVirtualKey, initDb, listSeededVirtualKeys } from './db.js';
 import { prismErrorHandler } from './errors.js';
 import { registerChatRoutes } from './routes/chat.js';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerAppChatRoutes } from './routes/appChat.js';
+import { initStateStore } from './stateStore.js';
 
-async function main() {
+export async function buildApp({ logger = true } = {}) {
   initDb();
+  await initStateStore();
 
-  const app = Fastify({
-    logger: true,
-  });
+  const app = Fastify({ logger });
 
   await app.register(cors, {
-    origin: true,
+    origin: corsOriginOption,
   });
 
   app.setErrorHandler(prismErrorHandler);
@@ -29,10 +32,19 @@ async function main() {
   await registerChatRoutes(app);
   await registerAdminRoutes(app);
   await registerAppChatRoutes(app);
+  return app;
+}
 
+async function main() {
+  if (process.env.NODE_ENV === 'production' && !resolveAdminToken()) {
+    console.error('PRISM_ADMIN_TOKEN is required in production');
+    process.exit(1);
+  }
+
+  const app = await buildApp();
   await app.listen({ port: config.port, host: config.host });
 
-  const keys = listSeededVirtualKeys();
+  const keys = listSeededVirtualKeys().map((key) => displayVirtualKey(key));
   app.log.info(
     {
       port: config.port,
@@ -45,7 +57,13 @@ async function main() {
   );
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

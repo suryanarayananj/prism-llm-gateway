@@ -1,4 +1,5 @@
 import { PrismError } from './errors.js';
+import { getRedis } from './stateStore.js';
 
 const WINDOW_MS = 60_000;
 
@@ -55,14 +56,67 @@ function getTpmBucket(virtualKey, now) {
   return bucket;
 }
 
+const RPM_SCRIPT = `
+local limit = tonumber(ARGV[1])
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+  redis.call('PEXPIRE', KEYS[1], 60000)
+end
+if current > limit then
+  redis.call('DECR', KEYS[1])
+  return -1
+end
+return current
+`;
+
+const TPM_RESERVE_SCRIPT = `
+local limit = tonumber(ARGV[1])
+local reserve = tonumber(ARGV[2])
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+if current + reserve > limit then
+  return -1
+end
+local nxt = current + reserve
+local ttl = redis.call('PTTL', KEYS[1])
+redis.call('SET', KEYS[1], tostring(nxt))
+if ttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], 60000)
+end
+return reserve
+`;
+
+const TPM_ADJUST_SCRIPT = `
+local reserved = tonumber(ARGV[1])
+local actual = tonumber(ARGV[2])
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+local nxt = current - reserved + actual
+if nxt < 0 then
+  nxt = 0
+end
+local ttl = redis.call('PTTL', KEYS[1])
+redis.call('SET', KEYS[1], tostring(nxt))
+if ttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], 60000)
+end
+return nxt
+`;
+
+function rpmKey(virtualKey) {
+  return `prism:rpm:${virtualKey}`;
+}
+
+function tpmKey(virtualKey) {
+  return `prism:tpm:${virtualKey}`;
+}
+
 /**
  * Check and consume one RPM slot for a virtual key.
- * Synchronous critical section — no await between check and consume.
+ * Memory path has no await between check and consume. Redis path is one Lua script.
  *
  * @param {string} virtualKey
  * @param {number} rpmLimit
  */
-export function checkAndConsumeRpm(virtualKey, rpmLimit) {
+export async function checkAndConsumeRpm(virtualKey, rpmLimit) {
   const limit = Number(rpmLimit);
   if (!Number.isFinite(limit) || limit <= 0) {
     throw new PrismError({
@@ -70,6 +124,22 @@ export function checkAndConsumeRpm(virtualKey, rpmLimit) {
       type: 'rate_limit_exceeded',
       message: 'Rate limit is not configured for this key',
     });
+  }
+
+  const redis = getRedis();
+  if (redis) {
+    const current = await redis.eval(RPM_SCRIPT, {
+      keys: [rpmKey(virtualKey)],
+      arguments: [String(limit)],
+    });
+    if (Number(current) < 0) {
+      throw new PrismError({
+        statusCode: 429,
+        type: 'rate_limit_exceeded',
+        message: `Rate limit of ${limit} requests per minute exceeded`,
+      });
+    }
+    return;
   }
 
   const now = Date.now();
@@ -93,7 +163,7 @@ export function checkAndConsumeRpm(virtualKey, rpmLimit) {
  * @param {number} reserveTokens
  * @returns {number} reserved amount (0 if TPM not enforced)
  */
-export function checkAndReserveTpm(virtualKey, tpmLimit, reserveTokens) {
+export async function checkAndReserveTpm(virtualKey, tpmLimit, reserveTokens) {
   if (tpmLimit == null || tpmLimit === '') {
     return 0;
   }
@@ -105,6 +175,22 @@ export function checkAndReserveTpm(virtualKey, tpmLimit, reserveTokens) {
   const reserve = Math.max(0, Math.floor(Number(reserveTokens) || 0));
   if (reserve <= 0) {
     return 0;
+  }
+
+  const redis = getRedis();
+  if (redis) {
+    const result = await redis.eval(TPM_RESERVE_SCRIPT, {
+      keys: [tpmKey(virtualKey)],
+      arguments: [String(limit), String(reserve)],
+    });
+    if (Number(result) < 0) {
+      throw new PrismError({
+        statusCode: 429,
+        type: 'tpm_limit_exceeded',
+        message: `Tokens-per-minute limit of ${limit} exceeded (need ${reserve} more)`,
+      });
+    }
+    return reserve;
   }
 
   const now = Date.now();
@@ -128,10 +214,19 @@ export function checkAndReserveTpm(virtualKey, tpmLimit, reserveTokens) {
  * @param {number} reserved
  * @param {number} actualTokens
  */
-export function finalizeTpmUsage(virtualKey, reserved, actualTokens) {
+export async function finalizeTpmUsage(virtualKey, reserved, actualTokens) {
   const reservedN = Math.max(0, Math.floor(Number(reserved) || 0));
   const actual = Math.max(0, Math.floor(Number(actualTokens) || 0));
   if (reservedN === 0 && actual === 0) {
+    return;
+  }
+
+  const redis = getRedis();
+  if (redis) {
+    await redis.eval(TPM_ADJUST_SCRIPT, {
+      keys: [tpmKey(virtualKey)],
+      arguments: [String(reservedN), String(actual)],
+    });
     return;
   }
 
@@ -145,11 +240,20 @@ export function finalizeTpmUsage(virtualKey, reserved, actualTokens) {
  * @param {string} virtualKey
  * @param {number} reserved
  */
-export function releaseTpmReservation(virtualKey, reserved) {
+export async function releaseTpmReservation(virtualKey, reserved) {
   const reservedN = Math.max(0, Math.floor(Number(reserved) || 0));
   if (reservedN === 0) {
     return;
   }
+  const redis = getRedis();
+  if (redis) {
+    await redis.eval(TPM_ADJUST_SCRIPT, {
+      keys: [tpmKey(virtualKey)],
+      arguments: [String(reservedN), '0'],
+    });
+    return;
+  }
+
   const now = Date.now();
   const bucket = getTpmBucket(virtualKey, now);
   bucket.tokens = Math.max(0, bucket.tokens - reservedN);

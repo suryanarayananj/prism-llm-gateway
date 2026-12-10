@@ -1,10 +1,13 @@
-# Prism gateway — Render Blueprint (free Web Service)
-# Dashboard: New → Blueprint → connect this repo, or create a Web Service manually.
+# Prism gateway — Render Blueprint (free Web Service, built from GitHub).
+# Keep the existing service and switch it from Docker to Node so the public URL stays the same.
 services:
   - type: web
     name: prism-gateway
-    runtime: docker
+    runtime: node
     plan: free
+    nodeVersion: "22"
+    buildCommand: npm install
+    startCommand: npm start
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
@@ -12,19 +15,21 @@ services:
       - key: PRISM_HOST
         value: 0.0.0.0
       - key: PRISM_DB_PATH
-        value: /data/prism.db
+        value: data/prism.db
       - key: PRISM_UPSTREAM
         value: openrouter
       - key: PRISM_UPSTREAM_TIMEOUT_MS
         value: "20000"
       - key: PRISM_ADMIN_TOKEN
         value: prism-admin-demo
+      - key: REDIS_URL
+        sync: false
       - key: TRANSFORMERS_CACHE
-        value: /cache/transformers
+        value: data/cache/transformers
       - key: HF_HOME
-        value: /cache/huggingface
+        value: data/cache/huggingface
       - key: XDG_CACHE_HOME
-        value: /cache
+        value: data/cache
       - key: OPENROUTER_API_KEY
         sync: false
       - key: OPENROUTER_BASE_URL

@@ -220,7 +220,7 @@ export async function registerAdminRoutes(app) {
 
   app.get('/admin/providers/health', async () => ({
     routing_strategy: getRoutingStrategy(),
-    providers: listProviderHealth(),
+    providers: await listProviderHealth(),
   }));
 
   app.get('/admin/providers/catalog', async () => getProviderCatalog());

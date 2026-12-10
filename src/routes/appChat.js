@@ -1,6 +1,8 @@
 import { config } from '../config.js';
 import { currentYearMonth } from '../budget.js';
-import { CHAT_PROXY_HEADER, CHAT_PROXY_VALUE } from '../auth.js';
+import { CHAT_KEY_HEADER, CHAT_PROXY_HEADER } from '../auth.js';
+import { streamCorsHeaders } from '../cors.js';
+import { getChatProxySecret } from '../secrets.js';
 import {
   accessModeAllowsChat,
   appendConversationMessages,
@@ -19,22 +21,11 @@ import { PrismError } from '../errors.js';
 import { verifyPassword } from '../passwords.js';
 import { extractAssistantFromSse } from '../providers/adapter.js';
 
-function chatProxyHeaders(virtualKey) {
+function chatProxyHeaders(session) {
   return {
     'Content-Type': 'application/json',
-    Authorization: `Bearer ${virtualKey}`,
-    [CHAT_PROXY_HEADER]: CHAT_PROXY_VALUE,
-  };
-}
-
-/** reply.hijack() skips Fastify CORS — add headers manually for Vercel → Render. */
-function streamCorsHeaders(request) {
-  const origin = request.headers.origin || '*';
-  return {
-    'Access-Control-Allow-Origin': origin,
-    Vary: 'Origin',
-    'Access-Control-Expose-Headers':
-      'x-prism-provider, x-prism-cache, x-prism-fallback, x-prism-escalation, x-prism-conversation-id, x-prism-verified',
+    [CHAT_PROXY_HEADER]: getChatProxySecret(),
+    [CHAT_KEY_HEADER]: String(session.key_id),
   };
 }
 
@@ -189,10 +180,10 @@ function parseVerdict(text) {
   return { agree: true, issue: '' };
 }
 
-async function completeOnce(base, virtualKey, model, messages) {
+async function completeOnce(base, session, model, messages) {
   const res = await fetch(`${base}/v1/chat/completions`, {
     method: 'POST',
-    headers: chatProxyHeaders(virtualKey),
+    headers: chatProxyHeaders(session),
     body: JSON.stringify({ model, messages, stream: false }),
   });
   const json = await res.json().catch(() => ({}));
@@ -220,14 +211,14 @@ function writeVerifiedSse(raw, text) {
  * Draft, check with the admin models, then one edit if a checker disagrees.
  * A failed checker returns the draft with verified false.
  */
-async function verifyAcrossModels({ base, virtualKey, writer, checkers, messages }) {
+async function verifyAcrossModels({ base, session, writer, checkers, messages }) {
   const question = lastUserText(messages);
-  const draft = await completeOnce(base, virtualKey, writer, messages);
+  const draft = await completeOnce(base, session, writer, messages);
   const issues = [];
   for (const checker of checkers) {
     let verdictText = '';
     try {
-      const checked = await completeOnce(base, virtualKey, checker, [
+      const checked = await completeOnce(base, session, checker, [
         {
           role: 'user',
           content:
@@ -248,7 +239,7 @@ async function verifyAcrossModels({ base, virtualKey, writer, checkers, messages
     return { content: draft.content, provider: draft.provider, verified: true };
   }
   try {
-    const revised = await completeOnce(base, virtualKey, writer, [
+    const revised = await completeOnce(base, session, writer, [
       ...messages,
       { role: 'assistant', content: draft.content },
       {
@@ -474,7 +465,7 @@ export async function registerAppChatRoutes(app) {
       try {
         result = await verifyAcrossModels({
           base,
-          virtualKey: session.virtual_key,
+          session,
           writer: requestedModel,
           checkers,
           messages,
@@ -525,7 +516,7 @@ export async function registerAppChatRoutes(app) {
 
     const upstream = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
-      headers: chatProxyHeaders(session.virtual_key),
+      headers: chatProxyHeaders(session),
       body: JSON.stringify({
         model: requestedModel,
         messages,

@@ -1,14 +1,16 @@
 import {
   accessModeAllowsApi,
   findVirtualKey,
+  findVirtualKeyById,
   getUserById,
   normalizeAccessMode,
 } from './db.js';
 import { PrismError } from './errors.js';
+import { chatProxyMatches } from './secrets.js';
 
-/** Header set by /app/chat when it proxies to /v1 so Chat-only keys still work. */
+/** Header set by the chat route when it calls /v1. The value is a process secret. */
 export const CHAT_PROXY_HEADER = 'x-prism-chat-proxy';
-export const CHAT_PROXY_VALUE = 'prism-internal';
+export const CHAT_KEY_HEADER = 'x-prism-key-id';
 
 /**
  * @param {string | undefined} authorization
@@ -23,22 +25,10 @@ export function extractBearer(authorization) {
 }
 
 /**
- * Authenticate virtual key from Authorization header.
- * @param {string | undefined} authorization
- * @param {{ allowChatProxy?: boolean }} [opts]
- * @returns {object} keyRecord from SQLite
+ * @param {object} keyRecord
+ * @param {{ allowChatOnly?: boolean }} [opts]
  */
-export function authenticateVirtualKey(authorization, opts = {}) {
-  const virtualKey = extractBearer(authorization);
-  if (!virtualKey) {
-    throw new PrismError({
-      statusCode: 401,
-      type: 'authentication_error',
-      message: 'Missing or invalid Authorization Bearer token',
-    });
-  }
-
-  const keyRecord = findVirtualKey(virtualKey);
+function assertKeyUsable(keyRecord, opts = {}) {
   if (!keyRecord || keyRecord.status !== 'active') {
     throw new PrismError({
       statusCode: 401,
@@ -58,7 +48,7 @@ export function authenticateVirtualKey(authorization, opts = {}) {
       });
     }
     const mode = normalizeAccessMode(user.access_mode);
-    if (!accessModeAllowsApi(mode) && !opts.allowChatProxy) {
+    if (!accessModeAllowsApi(mode) && !opts.allowChatOnly) {
       throw new PrismError({
         statusCode: 403,
         type: 'permission_error',
@@ -69,6 +59,50 @@ export function authenticateVirtualKey(authorization, opts = {}) {
   }
 
   return keyRecord;
+}
+
+/**
+ * Authenticate a virtual key from the Authorization header.
+ * Chat-only keys are rejected here. The chat route uses authenticateChatRequest.
+ *
+ * @param {string | undefined} authorization
+ * @returns {object} keyRecord from SQLite
+ */
+export function authenticateVirtualKey(authorization) {
+  const virtualKey = extractBearer(authorization);
+  if (!virtualKey) {
+    throw new PrismError({
+      statusCode: 401,
+      type: 'authentication_error',
+      message: 'Missing or invalid Authorization Bearer token',
+    });
+  }
+
+  return assertKeyUsable(findVirtualKey(virtualKey));
+}
+
+/**
+ * Trust the chat route only when it presents the process secret and a key id.
+ * A caller who only knows the virtual key cannot set this header to a working value.
+ *
+ * @param {import('fastify').FastifyRequest} request
+ */
+export function authenticateChatRequest(request) {
+  const proxyHeader = request.headers[CHAT_PROXY_HEADER];
+  if (!chatProxyMatches(proxyHeader)) {
+    return authenticateVirtualKey(request.headers.authorization);
+  }
+
+  const keyId = Number(request.headers[CHAT_KEY_HEADER]);
+  if (!Number.isInteger(keyId) || keyId <= 0) {
+    throw new PrismError({
+      statusCode: 401,
+      type: 'authentication_error',
+      message: 'Invalid virtual key',
+    });
+  }
+
+  return assertKeyUsable(findVirtualKeyById(keyId), { allowChatOnly: true });
 }
 
 /**

@@ -19,14 +19,14 @@ describe('checkAndConsumeRpm', () => {
     resetRpmBuckets();
   });
 
-  it('admits up to the limit and rejects the next', () => {
+  it('admits up to the limit and rejects the next', async () => {
     const key = 'test-key-rpm';
     const limit = 10;
     for (let i = 0; i < limit; i += 1) {
-      checkAndConsumeRpm(key, limit);
+      await checkAndConsumeRpm(key, limit);
     }
     assert.equal(getRpmCount(key), limit);
-    assert.throws(
+    await assert.rejects(
       () => checkAndConsumeRpm(key, limit),
       (err) =>
         err instanceof PrismError &&
@@ -35,7 +35,7 @@ describe('checkAndConsumeRpm', () => {
     );
   });
 
-  it('does not over-admit under a sync burst at the ceiling', () => {
+  it('does not over-admit under a sync burst at the ceiling', async () => {
     const key = 'test-key-burst';
     const limit = 10;
     let admitted = 0;
@@ -43,7 +43,7 @@ describe('checkAndConsumeRpm', () => {
 
     for (let i = 0; i < 50; i += 1) {
       try {
-        checkAndConsumeRpm(key, limit);
+        await checkAndConsumeRpm(key, limit);
         admitted += 1;
       } catch (err) {
         if (err instanceof PrismError && err.type === 'rate_limit_exceeded') {
@@ -65,19 +65,19 @@ describe('TPM limiter', () => {
     resetTpmBuckets();
   });
 
-  it('skips when tpm_limit is null', () => {
-    assert.equal(checkAndReserveTpm('k-null', null, 500), 0);
+  it('skips when tpm_limit is null', async () => {
+    assert.equal(await checkAndReserveTpm('k-null', null, 500), 0);
     assert.equal(getTpmCount('k-null'), 0);
   });
 
-  it('reserves tokens and rejects when the window would exceed the limit', () => {
+  it('reserves tokens and rejects when the window would exceed the limit', async () => {
     const key = 'test-key-tpm';
     const limit = 1000;
-    const reserved = checkAndReserveTpm(key, limit, 600);
+    const reserved = await checkAndReserveTpm(key, limit, 600);
     assert.equal(reserved, 600);
     assert.equal(getTpmCount(key), 600);
 
-    assert.throws(
+    await assert.rejects(
       () => checkAndReserveTpm(key, limit, 500),
       (err) =>
         err instanceof PrismError &&
@@ -87,17 +87,17 @@ describe('TPM limiter', () => {
     assert.equal(getTpmCount(key), 600);
   });
 
-  it('finalizes reserve to actual usage without over-counting', () => {
+  it('finalizes reserve to actual usage without over-counting', async () => {
     const key = 'test-key-tpm-final';
-    const reserved = checkAndReserveTpm(key, 5000, 400);
-    finalizeTpmUsage(key, reserved, 120);
+    const reserved = await checkAndReserveTpm(key, 5000, 400);
+    await finalizeTpmUsage(key, reserved, 120);
     assert.equal(getTpmCount(key), 120);
   });
 
-  it('releases reserve on failure', () => {
+  it('releases reserve on failure', async () => {
     const key = 'test-key-tpm-release';
-    const reserved = checkAndReserveTpm(key, 5000, 300);
-    releaseTpmReservation(key, reserved);
+    const reserved = await checkAndReserveTpm(key, 5000, 300);
+    await releaseTpmReservation(key, reserved);
     assert.equal(getTpmCount(key), 0);
   });
 

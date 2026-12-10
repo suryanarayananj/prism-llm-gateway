@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { config, resolveModelChain } from '../config.js';
+import { authenticateChatRequest, assertModelAllowed } from '../auth.js';
 import {
-  authenticateVirtualKey,
-  assertModelAllowed,
-  CHAT_PROXY_HEADER,
-  CHAT_PROXY_VALUE,
-} from '../auth.js';
-import { assertBudgetAndCaps, currentYearMonth } from '../budget.js';
+  currentYearMonth,
+  estimateHold,
+  releaseBudgetReservation,
+  reserveBudgetAndCaps,
+  settleBudgetReservation,
+} from '../budget.js';
 import {
   checkAndConsumeRpm,
   checkAndReserveTpm,
+  estimatePromptTokens,
   finalizeTpmUsage,
   releaseTpmReservation,
   tpmReserveForMessages,
@@ -70,6 +72,13 @@ export async function registerChatRoutes(app) {
     let routeReason = null;
     /** Tokens reserved against the TPM window for this request (0 if TPM off). */
     let tpmReserved = 0;
+    /** @type {{ estimatedCost: number, estimatedTokens: number } | null} */
+    let budgetHold = null;
+    /**
+     * Time until the first token is available. The rest of a stream is not latency.
+     * @type {number | null}
+     */
+    let latencyMs = null;
 
     const finishLog = () => {
       try {
@@ -87,7 +96,7 @@ export async function registerChatRoutes(app) {
           fallback: usedFallback,
           routeReason,
           retries,
-          latencyMs: Date.now() - started,
+          latencyMs: latencyMs ?? Date.now() - started,
           errorType,
         });
       } catch (logErr) {
@@ -133,12 +142,7 @@ export async function registerChatRoutes(app) {
         });
       }
 
-      const proxyHeader = String(
-        request.headers[CHAT_PROXY_HEADER] || '',
-      ).toLowerCase();
-      keyRecord = authenticateVirtualKey(request.headers.authorization, {
-        allowChatProxy: proxyHeader === CHAT_PROXY_VALUE,
-      });
+      keyRecord = authenticateChatRequest(request);
 
       const knownAliases = Object.keys(config.modelAliases);
       const isAlias = knownAliases.includes(requestedModel);
@@ -154,13 +158,12 @@ export async function registerChatRoutes(app) {
       }
 
       assertModelAllowed(keyRecord, requestedModel);
-      checkAndConsumeRpm(keyRecord.virtual_key, keyRecord.rpm_limit);
-      tpmReserved = checkAndReserveTpm(
+      await checkAndConsumeRpm(keyRecord.virtual_key, keyRecord.rpm_limit);
+      tpmReserved = await checkAndReserveTpm(
         keyRecord.virtual_key,
         keyRecord.tpm_limit,
         tpmReserveForMessages(messages),
       );
-      assertBudgetAndCaps(keyRecord);
 
       const guardPolicy = policyFromKeyRecord(keyRecord);
       const guard = enforceGuardrailsOnMessages(messages, guardPolicy);
@@ -189,6 +192,8 @@ export async function registerChatRoutes(app) {
         autoTier,
       });
 
+      budgetHold = reserveBudgetAndCaps(keyRecord, estimateHold(messages, modelChain));
+
       // Cache partition = requested alias/model (per-key + model)
       const cacheModel = requestedModel;
 
@@ -213,9 +218,11 @@ export async function registerChatRoutes(app) {
         costUsd = 0;
         promptTokens = 0;
         completionTokens = 0;
-        // Cache hits are $0 and do not burn TPM beyond releasing the pre-flight reserve.
-        releaseTpmReservation(keyRecord.virtual_key, tpmReserved);
+        // Cache hits are $0 and do not burn TPM or the budget hold.
+        await releaseTpmReservation(keyRecord.virtual_key, tpmReserved);
         tpmReserved = 0;
+        releaseBudgetReservation(keyRecord, budgetHold);
+        budgetHold = null;
         resolvedProvider = 'cache';
         // Prefer the stored upstream model id — cache partition may be an alias (fast/smart).
         resolvedModel =
@@ -225,6 +232,7 @@ export async function registerChatRoutes(app) {
             : null) || cacheModel;
         status = 'cache_hit';
         recordUsage({ cacheHit: true });
+        latencyMs = Date.now() - started;
         finishLog();
 
         const cachedBody = cacheResult.response;
@@ -276,31 +284,46 @@ export async function registerChatRoutes(app) {
           'x-prism-fallback': usedFallback ? 'true' : 'false',
         });
 
-        const { usage, content, midStreamError } = await pipeSseToClient(
-          opened.response,
-          reply.raw,
-        );
-
-        promptTokens = Number(usage?.prompt_tokens || 0);
-        completionTokens = Number(usage?.completion_tokens || 0);
-        costUsd = computeCostUsd(opened.providerModel, usage || undefined);
+        const { usage, content, partialContent, midStreamError, firstByteAt } =
+          await pipeSseToClient(opened.response, reply.raw);
+        if (firstByteAt != null) {
+          latencyMs = firstByteAt - started;
+        }
 
         if (midStreamError) {
-          recordProviderSample(opened.providerName, {
+          promptTokens = Number(usage?.prompt_tokens || 0) || estimatePromptTokens(messages);
+          completionTokens =
+            Number(usage?.completion_tokens || 0) ||
+            (partialContent ? Math.max(1, Math.ceil(String(partialContent).length / 4)) : 0);
+          costUsd = computeCostUsd(opened.providerModel, {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+          });
+          await recordProviderSample(opened.providerName, {
             ok: false,
-            latencyMs: Date.now() - started,
+            latencyMs: opened.openLatencyMs,
           });
           status = 'upstream_error';
           errorType = 'upstream_error';
-          finalizeTpmUsage(
+          await finalizeTpmUsage(
             keyRecord.virtual_key,
             tpmReserved,
             promptTokens + completionTokens,
           );
           tpmReserved = 0;
+          settleBudgetReservation(keyRecord, budgetHold, {
+            promptTokens,
+            completionTokens,
+            costUsd,
+          });
+          budgetHold = null;
           finishLog();
           return;
         }
+
+        promptTokens = Number(usage?.prompt_tokens || 0);
+        completionTokens = Number(usage?.completion_tokens || 0);
+        costUsd = computeCostUsd(opened.providerModel, usage || undefined);
 
         if (content) {
           try {
@@ -329,13 +352,18 @@ export async function registerChatRoutes(app) {
           }
         }
 
-        finalizeTpmUsage(
+        await finalizeTpmUsage(
           keyRecord.virtual_key,
           tpmReserved,
           promptTokens + completionTokens,
         );
         tpmReserved = 0;
-        recordUsage();
+        settleBudgetReservation(keyRecord, budgetHold, {
+          promptTokens,
+          completionTokens,
+          costUsd,
+        });
+        budgetHold = null;
         status = 'ok';
         finishLog();
         return;
@@ -369,6 +397,7 @@ export async function registerChatRoutes(app) {
       promptTokens = Number(result.body.usage?.prompt_tokens || 0);
       completionTokens = Number(result.body.usage?.completion_tokens || 0);
       costUsd = computeCostUsd(result.providerModel, result.body.usage);
+      latencyMs = Date.now() - started;
 
       await storeSemanticCache({
         virtualKey: keyRecord.virtual_key,
@@ -379,13 +408,18 @@ export async function registerChatRoutes(app) {
         ttlSeconds: keyRecord.cache_ttl_seconds,
       });
 
-      finalizeTpmUsage(
+      await finalizeTpmUsage(
         keyRecord.virtual_key,
         tpmReserved,
         promptTokens + completionTokens,
       );
       tpmReserved = 0;
-      recordUsage();
+      settleBudgetReservation(keyRecord, budgetHold, {
+        promptTokens,
+        completionTokens,
+        costUsd,
+      });
+      budgetHold = null;
       status = 'ok';
       finishLog();
 
@@ -403,8 +437,12 @@ export async function registerChatRoutes(app) {
       return result.body;
     } catch (err) {
       if (keyRecord && tpmReserved > 0) {
-        releaseTpmReservation(keyRecord.virtual_key, tpmReserved);
+        await releaseTpmReservation(keyRecord.virtual_key, tpmReserved);
         tpmReserved = 0;
+      }
+      if (keyRecord && budgetHold) {
+        releaseBudgetReservation(keyRecord, budgetHold);
+        budgetHold = null;
       }
       if (reply.raw.headersSent) {
         return;

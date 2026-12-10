@@ -115,7 +115,7 @@ export async function chatCompletionWithFailover({ modelChain, messages }) {
   let retries = 0;
   /** @type {Error | null} */
   let lastError = null;
-  const orderedChain = orderModelChainByHealth(modelChain);
+  const orderedChain = await orderModelChainByHealth(modelChain);
 
   for (let modelIndex = 0; modelIndex < orderedChain.length; modelIndex += 1) {
     const providerModel = orderedChain[modelIndex];
@@ -142,7 +142,7 @@ export async function chatCompletionWithFailover({ modelChain, messages }) {
         const latencyMs = Date.now() - started;
 
         if (!response.ok) {
-          recordProviderSample(provider.name, { ok: false, latencyMs });
+          await recordProviderSample(provider.name, { ok: false, latencyMs });
           lastError = new PrismError({
             statusCode: 502,
             type: 'upstream_error',
@@ -155,7 +155,7 @@ export async function chatCompletionWithFailover({ modelChain, messages }) {
           continue;
         }
 
-        recordProviderSample(provider.name, { ok: true, latencyMs });
+        await recordProviderSample(provider.name, { ok: true, latencyMs });
         return {
           body: parsed,
           providerName: provider.name,
@@ -164,7 +164,7 @@ export async function chatCompletionWithFailover({ modelChain, messages }) {
           retries,
         };
       } catch (err) {
-        recordProviderSample(provider.name, {
+        await recordProviderSample(provider.name, {
           ok: false,
           latencyMs: Date.now() - started,
         });
@@ -208,7 +208,7 @@ export async function openChatStreamWithFailover({ modelChain, messages }) {
   let retries = 0;
   /** @type {Error | null} */
   let lastError = null;
-  const orderedChain = orderModelChainByHealth(modelChain);
+  const orderedChain = await orderModelChainByHealth(modelChain);
 
   for (let modelIndex = 0; modelIndex < orderedChain.length; modelIndex += 1) {
     const providerModel = orderedChain[modelIndex];
@@ -235,7 +235,7 @@ export async function openChatStreamWithFailover({ modelChain, messages }) {
 
         if (!response.ok) {
           const parsed = await readJsonBody(response);
-          recordProviderSample(provider.name, { ok: false, latencyMs });
+          await recordProviderSample(provider.name, { ok: false, latencyMs });
           lastError = new PrismError({
             statusCode: 502,
             type: 'upstream_error',
@@ -249,7 +249,7 @@ export async function openChatStreamWithFailover({ modelChain, messages }) {
         }
 
         if (!response.body) {
-          recordProviderSample(provider.name, { ok: false, latencyMs });
+          await recordProviderSample(provider.name, { ok: false, latencyMs });
           lastError = new PrismError({
             statusCode: 502,
             type: 'upstream_error',
@@ -259,16 +259,17 @@ export async function openChatStreamWithFailover({ modelChain, messages }) {
         }
 
         // Open success: count as healthy open; mid-stream failure is handled later.
-        recordProviderSample(provider.name, { ok: true, latencyMs });
+        await recordProviderSample(provider.name, { ok: true, latencyMs });
         return {
           response,
           providerName: provider.name,
           providerModel,
           usedFallback: modelIndex > 0 || orderedChain[0] !== modelChain[0],
           retries,
+          openLatencyMs: latencyMs,
         };
       } catch (err) {
-        recordProviderSample(provider.name, {
+        await recordProviderSample(provider.name, {
           ok: false,
           latencyMs: Date.now() - started,
         });
@@ -303,7 +304,7 @@ export async function openChatStreamWithFailover({ modelChain, messages }) {
  *
  * @param {Response} upstreamResponse
  * @param {import('node:http').ServerResponse} clientRes
- * @returns {Promise<{ usage: object | null, content: string, midStreamError: Error | null }>}
+ * @returns {Promise<{ usage: object | null, content: string, partialContent: string, midStreamError: Error | null, firstByteAt: number | null }>}
  */
 export async function pipeSseToClient(upstreamResponse, clientRes) {
   const reader = upstreamResponse.body.getReader();
@@ -313,12 +314,17 @@ export async function pipeSseToClient(upstreamResponse, clientRes) {
   let usage = null;
   /** @type {Error | null} */
   let midStreamError = null;
+  /** Wall time when the first upstream chunk is written to the client. */
+  let firstByteAt = null;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) {
         break;
+      }
+      if (firstByteAt == null) {
+        firstByteAt = Date.now();
       }
       clientRes.write(value);
       buffer += decoder.decode(value, { stream: true });
@@ -352,10 +358,13 @@ export async function pipeSseToClient(upstreamResponse, clientRes) {
     }
   }
 
+  const partialContent = extractAssistantFromSse(buffer);
   return {
     usage,
-    content: midStreamError ? '' : extractAssistantFromSse(buffer),
+    content: midStreamError ? '' : partialContent,
+    partialContent,
     midStreamError,
+    firstByteAt,
   };
 }
 

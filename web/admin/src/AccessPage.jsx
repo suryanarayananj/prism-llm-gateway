@@ -875,6 +875,7 @@ export function UserPage() {
   const [form, setForm] = useState(emptyUser);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [revealedKey, setRevealedKey] = useState(null);
   const [confirm, confirmDialog] = useConfirm();
 
   const refresh = useCallback(async () => {
@@ -895,7 +896,9 @@ export function UserPage() {
     try {
       const result = await action();
       await refresh();
-      if (okMessage) {
+      if (typeof result === 'string') {
+        setNotice(result);
+      } else if (okMessage) {
         setNotice(okMessage);
       }
       return result;
@@ -964,6 +967,7 @@ export function UserPage() {
     await run(async () => {
       const result = await action(selected.key_id);
       if (result?.key?.rotated) {
+        setRevealedKey({ userId: selected.id, secret: result.key.virtual_key });
         setNotice(
           `Rotated. New secret: ${result.key.virtual_key}. Old secret no longer works.`,
         );
@@ -1029,7 +1033,9 @@ export function UserPage() {
   }
 
   if (view === 'detail' && selected) {
-    const seed = SEED_KEYS.has(selected.virtual_key);
+    const shownKey =
+      revealedKey?.userId === selected.id ? revealedKey.secret : selected.virtual_key;
+    const seed = SEED_KEYS.has(shownKey);
     return (
       <>
         {confirmDialog}
@@ -1087,7 +1093,7 @@ export function UserPage() {
           <h2>Virtual key</h2>
           <div className="detail-grid">
             <DetailField label="Secret">
-              <SecretKey value={selected.virtual_key} />
+              <SecretKey value={shownKey} />
               {seed ? <span className="seed-tag">seed</span> : null}
             </DetailField>
             <DetailField label="Key status">
@@ -1185,12 +1191,15 @@ export function UserPage() {
                 const created = await createUser(payload);
                 setSelectedId(created.id);
                 setView('detail');
+                if (created?.virtual_key) {
+                  setRevealedKey({ userId: created.id, secret: created.virtual_key });
+                }
+                return created?.virtual_key
+                  ? `User “${payload.username}” was created. Virtual key (copy now): ${created.virtual_key}`
+                  : `User “${payload.username}” was created with a virtual key.`;
               }
-            }, view === 'edit'
-              ? `User “${payload.username}” was saved.`
-              : payload.access_mode === 'api'
-                ? `User “${payload.username}” was created (API only — key ready for /v1).`
-                : `User “${payload.username}” was created with a virtual key.`);
+              return `User “${payload.username}” was saved.`;
+            });
           }}
         >
           <label>

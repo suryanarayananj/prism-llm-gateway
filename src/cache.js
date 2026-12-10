@@ -30,6 +30,37 @@ export function cachePromptText(messages) {
   return '';
 }
 
+/** Hash of sha256('') — single-turn prompts with no system or earlier turns. */
+export const EMPTY_CONTEXT_HASH = createHash('sha256').update('').digest('hex');
+
+/**
+ * Exact partition for everything except the last user message.
+ * Semantic match stays on that last message, inside this partition.
+ * @param {object[]} messages
+ */
+export function cacheContextHash(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  let lastUserIndex = -1;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i]?.role === 'user') {
+      lastUserIndex = i;
+      break;
+    }
+  }
+  const parts = [];
+  for (let i = 0; i < list.length; i += 1) {
+    if (i === lastUserIndex) {
+      continue;
+    }
+    const role = list[i]?.role;
+    if (role !== 'system' && role !== 'user' && role !== 'assistant') {
+      continue;
+    }
+    parts.push(`${role}:${String(list[i].content ?? '')}`);
+  }
+  return createHash('sha256').update(parts.join('\n')).digest('hex');
+}
+
 /**
  * Light normalization before embedding so question-frame paraphrases
  * ("What is X" / "Explain X") compare on intent, not wording.
@@ -138,8 +169,13 @@ export async function lookupSemanticCache({
     return { hit: false, score: null };
   }
 
+  const contextHash = cacheContextHash(messages);
   const query = await embedText(prompt);
-  const entries = getCacheEntriesForKeyModel(virtualKey, model);
+  const entries = getCacheEntriesForKeyModel(virtualKey, model).filter(
+    (entry) =>
+      entry.context_hash === contextHash ||
+      (!entry.context_hash && contextHash === EMPTY_CONTEXT_HASH),
+  );
 
   let best = null;
   let bestScore = -1;
@@ -211,8 +247,9 @@ export async function storeSemanticCache({
     return;
   }
 
+  const contextHash = cacheContextHash(messages);
   const vector = await embedText(prompt);
-  const promptHash = createHash('sha256').update(prompt).digest('hex');
+  const promptHash = createHash('sha256').update(`${contextHash}\n${prompt}`).digest('hex');
   const ttl = resolveCacheTtlSeconds(ttlSeconds);
 
   insertCacheEntry({
@@ -223,6 +260,7 @@ export async function storeSemanticCache({
     embedding: vectorToBuffer(vector),
     responseJson: JSON.stringify(response),
     expiresAt: expiresAtIso(ttl),
+    contextHash,
   });
 }
 

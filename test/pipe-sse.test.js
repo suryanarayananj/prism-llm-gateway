@@ -35,4 +35,32 @@ describe('pipeSseToClient mid-stream failure', () => {
     // No second provider content (would look like beta:) — only error path
     assert.doesNotMatch(joined, /beta:/);
   });
+
+  it('stamps the first chunk before the rest of the stream finishes', async () => {
+    const encoder = new TextEncoder();
+    let releaseSecond = () => {};
+    const secondChunk = new Promise((resolve) => {
+      releaseSecond = resolve;
+    });
+    const upstreamBody = new ReadableStream({
+      async start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'),
+        );
+        await secondChunk;
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    const clientRes = {
+      write() {},
+      end() {},
+    };
+    const pending = pipeSseToClient({ body: upstreamBody }, clientRes);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    releaseSecond();
+    const { firstByteAt } = await pending;
+    assert.equal(typeof firstByteAt, 'number');
+    assert.ok(Date.now() - firstByteAt >= 30);
+  });
 });

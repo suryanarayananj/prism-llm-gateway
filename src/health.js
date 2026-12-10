@@ -1,4 +1,5 @@
 import { config, findProviderForModel } from './config.js';
+import { getRedis } from './stateStore.js';
 
 /**
  * In-memory provider health samples for degradation-based failover
@@ -25,17 +26,30 @@ function prune(providerName, now = Date.now()) {
  * @param {string} providerName
  * @param {{ ok: boolean, latencyMs: number }} sample
  */
-export function recordProviderSample(providerName, sample) {
+function healthKey(providerName) {
+  return `prism:health:${providerName}`;
+}
+
+export async function recordProviderSample(providerName, sample) {
   if (!providerName) {
     return;
   }
   const now = Date.now();
-  const list = prune(providerName, now);
-  list.push({
+  const entry = {
     at: now,
     ok: Boolean(sample.ok),
     latencyMs: Math.max(0, Number(sample.latencyMs) || 0),
-  });
+  };
+  const redis = getRedis();
+  if (redis) {
+    const key = healthKey(providerName);
+    await redis.lPush(key, JSON.stringify(entry));
+    await redis.lTrim(key, 0, 199);
+    await redis.expire(key, Math.ceil(windowMs() / 1000));
+    return;
+  }
+  const list = prune(providerName, now);
+  list.push(entry);
   samplesByProvider.set(providerName, list);
 }
 
@@ -53,8 +67,29 @@ function percentile(sorted, p) {
 /**
  * @param {string} providerName
  */
-export function getProviderHealth(providerName) {
-  const list = prune(providerName);
+async function samplesFor(providerName) {
+  const redis = getRedis();
+  if (!redis) {
+    return prune(providerName);
+  }
+  try {
+    const raw = await redis.lRange(healthKey(providerName), 0, 199);
+    const cutoff = Date.now() - windowMs();
+    return raw
+      .map((item) => {
+        try {
+          return JSON.parse(item);
+        } catch {
+          return null;
+        }
+      })
+      .filter((sample) => sample && sample.at >= cutoff);
+  } catch {
+    return prune(providerName);
+  }
+}
+
+function summarize(providerName, list) {
   const total = list.length;
   const errors = list.filter((sample) => !sample.ok).length;
   const latencies = list
@@ -93,12 +128,20 @@ export function getProviderHealth(providerName) {
   };
 }
 
-export function listProviderHealth() {
+export async function getProviderHealth(providerName) {
+  return summarize(providerName, await samplesFor(providerName));
+}
+
+export async function listProviderHealth() {
   const names = new Set(config.providers.map((provider) => provider.name));
   for (const name of samplesByProvider.keys()) {
     names.add(name);
   }
-  return [...names].sort().map((name) => getProviderHealth(name));
+  const rows = [];
+  for (const name of [...names].sort()) {
+    rows.push(await getProviderHealth(name));
+  }
+  return rows;
 }
 
 export function getRoutingStrategy() {
@@ -142,9 +185,9 @@ function providerNameForModel(providerModel) {
  * @param {'failover' | 'least_latency' | 'weighted'} strategy
  * @param {number} indexInOriginal
  */
-function healthySortKey(providerModel, strategy, indexInOriginal) {
+function healthySortKey(providerModel, strategy, indexInOriginal, healthByName) {
   const name = providerNameForModel(providerModel);
-  const health = name ? getProviderHealth(name) : null;
+  const health = name ? healthByName.get(name) : null;
   const avg =
     health?.avg_latency_ms == null || !Number.isFinite(health.avg_latency_ms)
       ? Number.POSITIVE_INFINITY
@@ -165,19 +208,6 @@ function healthySortKey(providerModel, strategy, indexInOriginal) {
 }
 
 /**
- * True when this provider model should be skipped (degraded), unless every
- * remaining option is degraded — caller must keep at least one candidate.
- * @param {string} providerModel
- */
-export function isProviderModelDegraded(providerModel) {
-  const provider = findProviderForModel(providerModel);
-  if (!provider) {
-    return false;
-  }
-  return getProviderHealth(provider.name).degraded;
-}
-
-/**
  * Reorder chain:
  * 1) healthy before degraded
  * 2) among healthy: failover | least_latency | weighted (Stretch)
@@ -185,12 +215,21 @@ export function isProviderModelDegraded(providerModel) {
  *
  * @param {string[]} modelChain
  */
-export function orderModelChainByHealth(modelChain) {
+export async function orderModelChainByHealth(modelChain) {
   const strategy = getRoutingStrategy();
+  const healthByName = new Map();
+  for (const model of modelChain) {
+    const name = providerNameForModel(model);
+    if (name && !healthByName.has(name)) {
+      healthByName.set(name, await getProviderHealth(name));
+    }
+  }
   const healthy = [];
   const degraded = [];
   for (const model of modelChain) {
-    if (isProviderModelDegraded(model)) {
+    const name = providerNameForModel(model);
+    const health = name ? healthByName.get(name) : null;
+    if (health?.degraded) {
       degraded.push(model);
     } else {
       healthy.push(model);
@@ -201,7 +240,7 @@ export function orderModelChainByHealth(modelChain) {
     [...group]
       .map((model, index) => ({
         model,
-        key: healthySortKey(model, strategy, index),
+        key: healthySortKey(model, strategy, index, healthByName),
       }))
       .sort((a, b) => {
         if (a.key.primary !== b.key.primary) {

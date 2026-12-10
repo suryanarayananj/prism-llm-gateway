@@ -266,7 +266,7 @@ npm run eval:routing
 | Plane | Mechanism |
 |---|---|
 | Data plane | `Authorization: Bearer <virtual-key>` |
-| Admin API | `Authorization: Bearer <PRISM_ADMIN_TOKEN>` (default `prism-admin-demo`) |
+| Admin API | `Authorization: Bearer <PRISM_ADMIN_TOKEN>` (local default `prism-admin-demo`; required in production) |
 | Chat app | Session token issued by `POST /app/login` |
 
 ### Data plane
@@ -408,7 +408,10 @@ Structured in OpenAI’s `{ "error": { "message", "type", "code" } }` format:
 | `PRISM_ROUTING_STRATEGY` | `failover` (default), `least_latency`, or `weighted` | Determines provider selection order among **healthy** upstreams. |
 | `PRISM_CACHE_TTL_SECONDS` | Seconds (default `86400`) | Default TTL for semantic cache entries (overridable per key/plan). |
 | `PRISM_CLASSIFIER_MODEL` | OpenRouter model ID (default `openai/gpt-4o-mini`) | Judge model used when `auto` local heuristic confidence is low. |
-| `PRISM_ADMIN_TOKEN` | String (default `prism-admin-demo`) | Bearer token protecting `/admin/*` endpoints. |
+| `PRISM_ADMIN_TOKEN` | String | Bearer token protecting `/admin/*`. Required in production. Local runs use `prism-admin-demo` when it is unset. |
+| `PRISM_CORS_ORIGINS` | Comma-separated origins | Extra browser origins. Local Vite and the live Vercel apps are already allowed. |
+| `REDIS_URL` | Redis URL | Shared RPM, TPM, and provider health. Empty keeps those counters in memory. |
+| `PRISM_CHAT_PROXY_SECRET` | String | Server-only secret for the chat route. A public header cannot bypass chat-only keys. |
 
 **Routing strategies:**
 - `failover` — Strict priority order (`alpha` → `beta`), failing over on timeouts, errors, or degradation.

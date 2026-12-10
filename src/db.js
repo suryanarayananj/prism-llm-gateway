@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { config } from './config.js';
 import { hashPassword } from './passwords.js';
+import { canonicalVirtualKey, hashSecret, isStoredHash, keyHint } from './secrets.js';
 
 /** @type {DatabaseSync | null} */
 let db = null;
@@ -26,9 +27,11 @@ export function initDb() {
   createSchema(db);
   ensureCacheHitSchema(db);
   ensureAccessSchema(db);
+  ensureHoldColumns(db);
   db.exec('DROP TABLE IF EXISTS upstream_settings');
   seedIfNeeded(db);
   ensureKeyOwnership(db);
+  migrateStoredSecrets(db);
   ensureDemoChatUser();
   return db;
 }
@@ -149,6 +152,9 @@ function ensureCacheHitSchema(database) {
   if (!cols.some((col) => col.name === 'expires_at')) {
     database.exec('ALTER TABLE cache_entries ADD COLUMN expires_at TEXT');
   }
+  if (!cols.some((col) => col.name === 'context_hash')) {
+    database.exec('ALTER TABLE cache_entries ADD COLUMN context_hash TEXT');
+  }
   const keyCols = database.prepare('PRAGMA table_info(virtual_keys)').all();
   if (keyCols.length && !keyCols.some((col) => col.name === 'cache_ttl_seconds')) {
     database.exec('ALTER TABLE virtual_keys ADD COLUMN cache_ttl_seconds INTEGER');
@@ -175,6 +181,63 @@ function ensureCacheHitSchema(database) {
  * Same plan rules → separate meters (one virtual key per user).
  * @param {DatabaseSync} database
  */
+function ensureHoldColumns(database) {
+  const cols = database.prepare('PRAGMA table_info(usage)').all();
+  if (!cols.some((col) => col.name === 'reserved_cost_usd')) {
+    database.exec(
+      'ALTER TABLE usage ADD COLUMN reserved_cost_usd REAL NOT NULL DEFAULT 0',
+    );
+  }
+  if (!cols.some((col) => col.name === 'reserved_tokens')) {
+    database.exec(
+      'ALTER TABLE usage ADD COLUMN reserved_tokens INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  const keyCols = database.prepare('PRAGMA table_info(virtual_keys)').all();
+  if (keyCols.length && !keyCols.some((col) => col.name === 'key_hint')) {
+    database.exec('ALTER TABLE virtual_keys ADD COLUMN key_hint TEXT');
+  }
+}
+
+function migrateStoredSecrets(database) {
+  const keys = database
+    .prepare('SELECT id, virtual_key, key_hint FROM virtual_keys')
+    .all();
+  for (const row of keys) {
+    if (isStoredHash(row.virtual_key)) {
+      continue;
+    }
+    const plain = row.virtual_key;
+    const hashed = hashSecret(plain);
+    const hint = row.key_hint || keyHint(plain);
+    database.exec('BEGIN');
+    try {
+      for (const table of ['usage', 'cache_entries', 'cache_hits', 'request_logs']) {
+        database
+          .prepare(`UPDATE ${table} SET virtual_key = ? WHERE virtual_key = ?`)
+          .run(hashed, plain);
+      }
+      database
+        .prepare('UPDATE virtual_keys SET virtual_key = ?, key_hint = ? WHERE id = ?')
+        .run(hashed, hint, row.id);
+      database.exec('COMMIT');
+    } catch (err) {
+      database.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  const sessions = database.prepare('SELECT token FROM chat_sessions').all();
+  for (const row of sessions) {
+    if (isStoredHash(row.token)) {
+      continue;
+    }
+    database
+      .prepare('UPDATE chat_sessions SET token = ? WHERE token = ?')
+      .run(hashSecret(row.token), row.token);
+  }
+}
+
 function ensureAccessSchema(database) {
   const userCols = database.prepare('PRAGMA table_info(users)').all();
   if (!userCols.some((col) => col.name === 'username')) {
@@ -388,20 +451,21 @@ function applyPlanToUserKey(database, userId, teamName, plan) {
         plan.guardrail_pii || 'flag',
         existing.id,
       );
-    return existing.id;
+    return { id: existing.id, secret: null };
   }
 
   const virtualKey = `prism-sk-${randomBytes(9).toString('hex')}`;
   const result = database
     .prepare(
       `INSERT INTO virtual_keys (
-         virtual_key, team, user_id, monthly_budget_usd, rpm_limit, tpm_limit,
+         virtual_key, key_hint, team, user_id, monthly_budget_usd, rpm_limit, tpm_limit,
          token_cap, model_allowlist, verify_models, cache_enabled, cache_similarity,
          guardrail_injection, guardrail_pii, status
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
     )
     .run(
-      virtualKey,
+      hashSecret(virtualKey),
+      keyHint(virtualKey),
       teamName,
       userId,
       plan.monthly_budget_usd,
@@ -415,7 +479,7 @@ function applyPlanToUserKey(database, userId, teamName, plan) {
       plan.guardrail_injection || 'block',
       plan.guardrail_pii || 'flag',
     );
-  return Number(result.lastInsertRowid);
+    return { id: Number(result.lastInsertRowid), secret: virtualKey };
 }
 
 /**
@@ -439,13 +503,13 @@ function seedIfNeeded(database) {
   `);
 
   const findKey = database.prepare(
-    'SELECT id FROM virtual_keys WHERE virtual_key = ?',
+    'SELECT id FROM virtual_keys WHERE virtual_key = ? OR virtual_key = ?',
   );
 
   database.exec('BEGIN');
   try {
     for (const tenant of config.seedTenants) {
-      if (findKey.get(tenant.virtual_key)) {
+      if (findKey.get(tenant.virtual_key, hashSecret(tenant.virtual_key))) {
         continue;
       }
 
@@ -490,8 +554,8 @@ function ensureKeyOwnership(database) {
   try {
     for (const tenant of config.seedTenants) {
       const key = database
-        .prepare('SELECT * FROM virtual_keys WHERE virtual_key = ?')
-        .get(tenant.virtual_key);
+        .prepare('SELECT * FROM virtual_keys WHERE virtual_key = ? OR virtual_key = ?')
+        .get(tenant.virtual_key, hashSecret(tenant.virtual_key));
       if (!key) {
         continue;
       }
@@ -541,7 +605,12 @@ function ensureKeyOwnership(database) {
       )
       .all();
     for (const orphan of orphans) {
-      if (seedByKey.has(orphan.virtual_key)) {
+      if (
+        seedByKey.has(orphan.virtual_key) ||
+        config.seedTenants.some(
+          (tenant) => hashSecret(tenant.virtual_key) === orphan.virtual_key,
+        )
+      ) {
         continue;
       }
       const username = `api-key-${orphan.id}`;
@@ -567,10 +636,37 @@ function ensureKeyOwnership(database) {
  * @param {string} virtualKey
  * @returns {object | undefined}
  */
+export function displayVirtualKey(stored) {
+  if (!stored) {
+    return stored;
+  }
+  const seed = config.seedTenants.find(
+    (tenant) =>
+      tenant.virtual_key === stored || hashSecret(tenant.virtual_key) === stored,
+  );
+  if (seed) {
+    return seed.virtual_key;
+  }
+  if (!isStoredHash(stored)) {
+    return stored;
+  }
+  const row = getDb()
+    .prepare('SELECT key_hint FROM virtual_keys WHERE virtual_key = ?')
+    .get(stored);
+  return row?.key_hint || 'prism-sk-…';
+}
+
 export function findVirtualKey(virtualKey) {
+  if (!virtualKey) {
+    return undefined;
+  }
   return getDb()
     .prepare('SELECT * FROM virtual_keys WHERE virtual_key = ?')
-    .get(virtualKey);
+    .get(canonicalVirtualKey(virtualKey));
+}
+
+export function findVirtualKeyById(id) {
+  return getDb().prepare('SELECT * FROM virtual_keys WHERE id = ?').get(id);
 }
 
 /**
@@ -698,7 +794,7 @@ export function listSeededVirtualKeys() {
 export function getCacheEntriesForKeyModel(virtualKey, model) {
   return getDb()
     .prepare(
-      `SELECT id, virtual_key, model, embedding, response_json, hit_count, expires_at
+      `SELECT id, virtual_key, model, embedding, response_json, hit_count, expires_at, context_hash
        FROM cache_entries
        WHERE virtual_key = ? AND model = ?
          AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))`,
@@ -717,12 +813,13 @@ export function insertCacheEntry({
   embedding,
   responseJson,
   expiresAt = null,
+  contextHash = null,
 }) {
   getDb()
     .prepare(
       `INSERT INTO cache_entries (
-         virtual_key, model, prompt_hash, prompt_text, embedding, response_json, hit_count, expires_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+         virtual_key, model, prompt_hash, prompt_text, embedding, response_json, hit_count, expires_at, context_hash
+       ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
     )
     .run(
       virtualKey,
@@ -732,6 +829,7 @@ export function insertCacheEntry({
       embedding,
       responseJson,
       expiresAt ?? null,
+      contextHash ?? null,
     );
 }
 
@@ -812,6 +910,9 @@ export function getLifetimeCacheHitStats() {
  * Prefers monthly usage row; also returns log-window aggregates when from/to set.
  */
 export function getAdminUsage({ virtualKey = null, from = null, to = null } = {}) {
+  if (virtualKey) {
+    virtualKey = canonicalVirtualKey(virtualKey);
+  }
   const database = getDb();
 
   let usageQuery = 'SELECT * FROM usage';
@@ -1048,7 +1149,7 @@ export function getAdminUsage({ virtualKey = null, from = null, to = null } = {}
   const overallCostUsd = Number(logTotals?.cost_usd ?? 0);
 
   return {
-    key: virtualKey || 'all',
+    key: virtualKey ? displayVirtualKey(virtualKey) : 'all',
     from: from || null,
     to: to || null,
     requests: Number(monthRow?.requests ?? logTotals?.requests ?? 0),
@@ -1064,7 +1165,10 @@ export function getAdminUsage({ virtualKey = null, from = null, to = null } = {}
     this_month_tokens: Number(thisMonthRow?.tokens ?? 0),
     cache_hits: Number(monthRow?.cache_hits ?? logTotals?.cache_hits ?? 0),
     log_window: logTotals,
-    usage_rows: usageRows,
+    usage_rows: usageRows.map((row) => ({
+      ...row,
+      virtual_key: displayVirtualKey(row.virtual_key),
+    })),
     by_team: byTeam,
     by_user: byUser,
     by_model: byModel,
@@ -1101,6 +1205,9 @@ export function getObservabilityStats({
   from = null,
   to = null,
 } = {}) {
+  if (virtualKey) {
+    virtualKey = canonicalVirtualKey(virtualKey);
+  }
   const database = getDb();
   const where = [];
   const params = [];
@@ -1249,7 +1356,7 @@ export function getObservabilityStats({
     }));
 
   return {
-    key: virtualKey || 'all',
+    key: virtualKey ? displayVirtualKey(virtualKey) : 'all',
     from: from || null,
     to: to || null,
     latency,
@@ -1269,19 +1376,29 @@ export function getObservabilityStats({
 /**
  * @param {{ virtualKey?: string | null, limit?: number }} opts
  */
+function withDisplayKey(row) {
+  if (!row || !Object.prototype.hasOwnProperty.call(row, 'virtual_key')) {
+    return row;
+  }
+  return { ...row, virtual_key: displayVirtualKey(row.virtual_key) };
+}
+
 export function getAdminLogs({ virtualKey = null, limit = 50 } = {}) {
   const lim = Math.min(Math.max(Number(limit) || 50, 1), 500);
-  if (virtualKey) {
+  const storedKey = virtualKey ? canonicalVirtualKey(virtualKey) : null;
+  if (storedKey) {
     return getDb()
       .prepare(
         `SELECT * FROM request_logs WHERE virtual_key = ?
          ORDER BY id DESC LIMIT ?`,
       )
-      .all(virtualKey, lim);
+      .all(storedKey, lim)
+      .map(withDisplayKey);
   }
   return getDb()
     .prepare('SELECT * FROM request_logs ORDER BY id DESC LIMIT ?')
-    .all(lim);
+    .all(lim)
+    .map(withDisplayKey);
 }
 
 function replyPreview(responseJson) {
@@ -1318,7 +1435,7 @@ export function listAdminCacheEntries(limit = 200) {
     .all(lim)
     .map((row) => ({
       id: row.id,
-      virtual_key: row.virtual_key,
+      virtual_key: displayVirtualKey(row.virtual_key),
       model: row.model,
       prompt_hash: row.prompt_hash,
       prompt_text: row.prompt_text,
@@ -1345,7 +1462,8 @@ export function listAdminCacheHits(limit = 200) {
        ORDER BY id DESC
        LIMIT ?`,
     )
-    .all(lim);
+    .all(lim)
+    .map(withDisplayKey);
 }
 
 export function countRequestLogs() {
@@ -1392,7 +1510,7 @@ export function listAdminKeys() {
     `,
     )
     .all()
-    .map(mapAdminKeyRow);
+    .map((row) => withDisplayKey(mapAdminKeyRow(row)));
 }
 
 export function getAdminKeyById(id) {
@@ -1415,7 +1533,11 @@ export function getAdminKeyById(id) {
 
 /** Pack seed keys must stay fixed for smoke/load demos. */
 export function isSeedVirtualKey(virtualKey) {
-  return config.seedTenants.some((tenant) => tenant.virtual_key === virtualKey);
+  return config.seedTenants.some(
+    (tenant) =>
+      tenant.virtual_key === virtualKey ||
+      hashSecret(tenant.virtual_key) === virtualKey,
+  );
 }
 
 function mintVirtualKeyString() {
@@ -1520,13 +1642,14 @@ export function createManagedKey(fields) {
   const result = getDb()
     .prepare(
       `INSERT INTO virtual_keys (
-         virtual_key, team, user_id, monthly_budget_usd, rpm_limit, tpm_limit,
+         virtual_key, key_hint, team, user_id, monthly_budget_usd, rpm_limit, tpm_limit,
          token_cap, model_allowlist, verify_models, cache_enabled, cache_similarity,
          guardrail_injection, guardrail_pii, status
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
     )
     .run(
-      virtualKey,
+      hashSecret(virtualKey),
+      keyHint(virtualKey),
       team,
       userId,
       monthlyBudgetUsd,
@@ -1540,7 +1663,8 @@ export function createManagedKey(fields) {
       guardrailInjection,
       guardrailPii,
     );
-  return getAdminKeyById(Number(result.lastInsertRowid));
+  const created = getAdminKeyById(Number(result.lastInsertRowid));
+  return { ...created, virtual_key: virtualKey };
 }
 
 export function disableVirtualKey(id) {
@@ -1599,8 +1723,8 @@ export function rotateVirtualKey(id) {
 
   return runTxn((database) => {
     database
-      .prepare(`UPDATE virtual_keys SET virtual_key = ? WHERE id = ?`)
-      .run(newKey, id);
+      .prepare(`UPDATE virtual_keys SET virtual_key = ?, key_hint = ? WHERE id = ?`)
+      .run(hashSecret(newKey), keyHint(newKey), id);
     database
       .prepare(`UPDATE usage SET virtual_key = ? WHERE virtual_key = ?`)
       .run(newKey, oldKey);
@@ -1612,7 +1736,8 @@ export function rotateVirtualKey(id) {
       .run(newKey, oldKey);
     return {
       ...getAdminKeyById(id),
-      previous_virtual_key: oldKey,
+      virtual_key: newKey,
+      previous_virtual_key: key.key_hint || displayVirtualKey(oldKey),
       rotated: true,
     };
   });
@@ -1947,6 +2072,7 @@ export function listAccessUsers() {
       access_mode: normalizeAccessMode(row.access_mode),
       has_password: Boolean(row.has_password),
       key_models: row.key_models ? JSON.parse(row.key_models) : [],
+      virtual_key: row.virtual_key ? displayVirtualKey(row.virtual_key) : row.virtual_key,
     }));
 }
 
@@ -1978,7 +2104,7 @@ export function createAccessUser({
       )
       .run(name, team, username, passwordHash || null, mode);
     const userId = Number(result.lastInsertRowid);
-    applyPlanToUserKey(database, userId, team, plan);
+    const createdKey = applyPlanToUserKey(database, userId, team, plan);
     return {
       id: userId,
       name,
@@ -1988,6 +2114,7 @@ export function createAccessUser({
       plan_id: plan.id,
       plan_name: plan.name,
       has_password: Boolean(passwordHash),
+      virtual_key: createdKey?.secret || null,
     };
   });
 }
@@ -2113,7 +2240,7 @@ export function createChatSession(userId) {
   const token = randomBytes(24).toString('hex');
   getDb()
     .prepare('INSERT INTO chat_sessions (token, user_id) VALUES (?, ?)')
-    .run(token, userId);
+    .run(hashSecret(token), userId);
   return token;
 }
 
@@ -2126,7 +2253,7 @@ export function resolveChatSession(token) {
     .prepare(
       `SELECT u.id AS user_id, u.name, u.username, u.team, u.status AS user_status,
               u.token_cap AS user_token_cap, u.access_mode,
-              vk.virtual_key, vk.model_allowlist, vk.verify_models,
+              vk.id AS key_id, vk.virtual_key, vk.model_allowlist, vk.verify_models,
               vk.token_cap AS key_token_cap,
               vk.status AS key_status
        FROM chat_sessions s
@@ -2139,7 +2266,7 @@ export function resolveChatSession(token) {
        )
        WHERE s.token = ?`,
     )
-    .get(token);
+    .get(canonicalVirtualKey(token));
 }
 
 function titleFromPrompt(text) {

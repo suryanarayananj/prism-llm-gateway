@@ -20,6 +20,7 @@ services:
       PRISM_DB_PATH: /data/prism.db
       PRISM_UPSTREAM_TIMEOUT_MS: "20000"
       PRISM_ADMIN_TOKEN: prism-admin-demo
+      REDIS_URL: ${REDIS_URL:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
       TRANSFORMERS_CACHE: /cache/transformers
