@@ -1,6 +1,6 @@
 # Prism: AI-Powered LLM API Gateway
 
-An OpenAI-compatible LLM API gateway providing a single entry point for applications with virtual API keys, USD/token budgets, RPM/TPM rate limits, model aliases (`fast` / `smart` / `auto`), per-key semantic caching, and model failover. Includes a React Admin Console and Chat UI built on top of the gateway.
+An OpenAI-compatible LLM API gateway providing a single entry point for applications with virtual API keys, USD/token budgets, RPM/TPM rate limits, model aliases (`fast` / `smart` / `auto`), per-key semantic caching, and multi-provider failover. Includes a React Admin Console and Chat UI built on top of the gateway.
 
 ---
 
