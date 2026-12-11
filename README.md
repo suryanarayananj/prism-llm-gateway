@@ -15,8 +15,8 @@ The backend runs on Render's free tier and sleeps after inactivity. Open the hea
 ### 2. Launch the Interfaces
 | Interface | Live URL | Credentials / Notes |
 |---|---|---|
-| **Chat UI** | https://prism-chat-theta.vercel.app | **Username:** `demo` / **Password:** `demo123` |
-| **Admin Console** | https://prism-admin-theta.vercel.app | **Admin Token (if prompted):** `prism-admin-demo` |
+| **Chat UI** | https://prism-chat-gateway.vercel.app | **Username:** `demo` / **Password:** `demo123` |
+| **Admin Console** | https://prism-admin-gateway.vercel.app | **Admin Token (if prompted):** `prism-admin-demo` |
 
 ### 3. Quick 60-Second Walkthrough
 1. **Test Routing & Streaming (Chat UI):** Sign in as `demo` and send a prompt (e.g., *"What is an LLM?"*) to observe SSE streaming and auto-routing.

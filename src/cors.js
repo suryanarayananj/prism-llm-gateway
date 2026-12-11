@@ -4,9 +4,8 @@ const DEFAULT_ORIGINS = [
   'http://localhost:5174',
   'http://127.0.0.1:5173',
   'http://127.0.0.1:5174',
-  'https://prism-chat-theta.vercel.app',
-  'https://prism-admin-theta.vercel.app',
-  'https://chat-ten-kohl-47.vercel.app',
+  'https://prism-chat-gateway.vercel.app',
+  'https://prism-admin-gateway.vercel.app',
 ];
 
 export function allowedOrigins() {
