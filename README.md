@@ -1,8 +1,6 @@
 # Prism: AI-Powered LLM API Gateway
 
-An OpenAI-compatible LLM API gateway providing a single entry point for applications with virtual API keys, USD/token budgets, RPM/TPM rate limits, model aliases (`fast` / `smart` / `auto`), per-key semantic caching, and multi-provider failover. Includes a React Admin Console and Chat UI built on top of the gateway.
-
-**Verification & Benchmarks:** [`VERIFICATION.md`](VERIFICATION.md) (smoke tests, concurrency load tests, routing accuracy evaluation, cost reconciliation, and latency percentiles).
+An OpenAI-compatible LLM API gateway providing a single entry point for applications with virtual API keys, USD/token budgets, RPM/TPM rate limits, model aliases (`fast` / `smart` / `auto`), per-key semantic caching, and model failover. Includes a React Admin Console and Chat UI built on top of the gateway.
 
 ---
 
@@ -477,13 +475,11 @@ python scripts/load_test.py --url http://localhost:8080 --key prism-sk-free-7g8h
 curl -s "http://localhost:8080/admin/usage?key=prism-sk-free-7g8h9i" -H "Authorization: Bearer prism-admin-demo"
 ```
 
-Full benchmark outputs are documented in [`VERIFICATION.md`](VERIFICATION.md).
-
 ---
 
 ## Known limitations
 
-- **Single-node rate limiting:** RPM/TPM buckets are stored in-memory per process and reset on restart; multi-instance deployments would require a shared Redis store.
+- **Rate limits without Redis:** When `REDIS_URL` is unset, RPM/TPM counters stay in memory for that one process and reset on restart. With `REDIS_URL` set, those counters and provider-health samples are shared.
 - **Single-writer persistence:** SQLite WAL is optimized for single-node deployments rather than horizontally scaled writers.
 - **Embedding cold start:** First boot downloads `Xenova/all-MiniLM-L6-v2` weights unless the `prism-embeddings` volume is pre-warmed.
 
@@ -500,6 +496,5 @@ scripts/                Smoke tests and load tests
 test/                   Unit tests and routing/cache evaluation suite
 Dockerfile              Gateway container image
 docker-compose.yml      Gateway plus persistent volumes
-VERIFICATION.md         Smoke, load, routing accuracy, and latency benchmarks
 README.md               Architecture, setup, API reference, and live demo guide
 ```
